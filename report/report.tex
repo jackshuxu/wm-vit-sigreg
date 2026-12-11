@@ -1,0 +1,394 @@
+% Project report in the official NeurIPS 2025 style (neurips_2025.sty, from media.neurips.cc).
+\documentclass{article}
+
+\usepackage[final,nonatbib]{neurips_2025}
+\AtBeginDocument{\newgeometry{margin=0.75in}}
+\newlength{\figw}\setlength{\figw}{5.5in}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[font=small,labelfont=bf,skip=3pt]{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\usepackage{microtype}
+
+\setlist{nosep,leftmargin=1.2em}
+
+% first-page footnote: a course report, not a NeurIPS paper
+\makeatletter
+\renewcommand{\@noticestring}{CSCI 2952X course project, Brown University, 2026.}
+\makeatother
+
+\newcommand{\z}{\mathbf{z}}
+\newcommand{\zh}{\hat{\mathbf{z}}}
+
+\title{An Action-Conditioned World Model from Pixels:\\Conv-Stem ViT with Per-Environment SIGReg}
+
+\author{Jack Xu \\ Brown University \And Henry Wang \\ Brown University}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+  We trained an action-conditioned world model on 3,332 unlabeled episodes from the two environments in the
+  GalilAI world-model challenge. Our first local evaluation gave a ResNet model a score of 1.378, well above
+  its hidden leaderboard score of 1.095. Most of the discrepancy came from the action sequences we used as
+  distractors in the planning test. After calibration, the same recipe scored 1.112 locally. Our final model,
+  a vision transformer with a convolutional stem, a FiLM residual predictor, and separate SIGReg penalties
+  for each environment, scored \textbf{1.127} on the leaderboard, where the reference scores 1.0.
+  In local tests, the convolutional stem preserved planning performance under a one-pixel shift, and
+  per-environment SIGReg reduced the decline in performance late in training. In an ablation of the final
+  model, applying SIGReg to the mixed batch lowered the local score by 0.72, removing temporal InfoNCE
+  made two of three seeds fail on Maze, and removing the planning loss lowered the score by 0.05.
+
+\end{abstract}
+\suppressfloats[t]
+
+% ---------------------------------------------------------------- 1
+\section{Introduction}
+
+In the GalilAI challenge, a model sees three frames of a moving agent and predicts how its embedding will
+change under a sequence of actions. This follows the joint-embedding predictive architecture
+(JEPA)~\citep{lewm,lejepa}. A useful embedding has to capture the small part of the image that moves.
+The background fills most of each frame and is easy to predict, but it tells us little about where the agent
+will end up.
+
+We had only frames and actions for training. The organizers evaluated submissions on hidden probe and planning
+tasks, reported one overall score, and allowed five uploads a day. To compare training runs, we
+needed a local estimate of that score.
+
+% ---------------------------------------------------------------- 2
+\section{Task and data}
+\label{sec:task}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.8\figw]{figs/task.png}
+  \caption{The model encodes three observed frames as $\z_0$ and predicts five future embeddings,
+    $\zh_1,\dots,\zh_5$, one for each group of five actions.}
+
+\label{fig:task}
+\end{figure}
+
+\textbf{Submission requirements.} Each submission is a single ONNX file of at most 20\,MiB and must complete
+CPU inference in under four minutes. The model receives three $64{\times}64$ RGB frames
+($o_{t-10},o_{t-5},o_t$) and the next 25 two-dimensional actions ($a_t,\dots,a_{t+24}$).
+It computes the current embedding $\z_0$ from the frames alone. To predict the embedding $\zh_k$ at time
+$t+5k$, it may use only the first $5k$ actions, for $k=1,\ldots,5$ (Fig.~\ref{fig:task}).
+
+\textbf{Training data.} The 3,332 episodes contain 251,600 frames of an agent moving under random actions.
+In \emph{Wall}, a red agent moves between two rooms connected by a door. Its 1,632 episodes each last
+50 steps and use smooth actions with values up to 1.8. In \emph{PointMaze} (Maze), a green agent moves through
+a U-shaped maze. Its 1,700 episodes each last 100 steps and use actions drawn uniformly from $[-1,1]$.
+Although the data contain no state, reward, or environment labels, episode length lets us group samples by
+environment during training. Each training clip contains eight frames sampled every five steps from $t-10$
+to $t+25$. These form six overlapping three-frame windows. We pair them with the 25 actions starting at $t$.
+
+\textbf{Hidden evaluation.} Linear probes measure how well the embeddings encode position and inverse dynamics
+in both environments, and velocity in Maze, using $R^2$. A planning test in each environment asks whether
+the true action sequence brings the predicted endpoint closer to the observed goal embedding than any
+distractor does. The organizers normalize each of these seven scores against the untrained encoder
+and reference model, average them within each environment, then across environments.
+
+% ---------------------------------------------------------------- 3
+\section{Calibrating the local evaluation}
+\label{sec:judge}
+
+We held out every tenth episode (334 in total) and divided the holdout by episode into splits A and B.
+We chose models and stopping steps on split A and evaluated split B afterward. To obtain labels for the probes, we took advantage of the
+agent's distinctive color. The centroid of the red or green pixels gives its position, and differences
+in position between frames give velocity. We used these labels only for evaluation. We standardized the
+features, fit ridge probes with \texttt{RidgeCV}, and computed out-of-fold $R^2$ with two folds grouped by
+episode. We used the leaderboard's normalization. Across runs in the last round of search, the two splits'
+scores had a correlation of $r=0.83$. Seeds of one configuration differed by about 0.004.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.85\figw]{figs/calibration.png}
+  \caption{\textbf{Left.} Per-task scores for the same ResNet submission (submit2) on the hidden evaluation
+    and on our local evaluation before and after calibration. The largest discrepancies were in planning.
+    \textbf{Right.} Planning scores with each distractor family tested separately. Combining 22 random
+    sequences from the same environment with 9 perturbations ($\sigma=1$) closely matched the hidden
+    planning scores in both environments.}
+
+\label{fig:calib}
+\end{figure}
+
+Our first local evaluation scored the ResNet submission at 1.378, compared with 1.095 on the leaderboard.
+When we examined the seven hidden task scores for that submission, planning accounted for 85\% of the
+gap (Fig.~\ref{fig:calib}). Most of our distractors were small perturbations of the true actions, so our
+test emphasized fine differences between similar trajectories. We rescored the model with each family of
+distractors separately. A mix of about 70\% random sequences from the same environment and 30\% Gaussian
+perturbations ($\sigma=1$) gave the closest match to the hidden planning scores. After also matching the
+organizers' probe procedure and averaging by environment, we obtained a local score of 1.112. This changed
+how we interpreted our earlier search. Over 194 runs and 157 GPU-hours, the apparent gain had been 0.34
+points. On the calibrated evaluation, it was about 0.04.
+
+% ---------------------------------------------------------------- 4
+\section{Method}
+\label{sec:method}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.7\figw]{figs/encoder.png}
+  \caption{The encoder maps three frames to an $8{\times}8$ grid of tokens. After four transformer blocks,
+    we reduce each token to 32 features and flatten the grid to retain spatial information. A separate
+    keypoint branch supplies 48 coordinates to the final projection.}
+
+\label{fig:encoder}
+\end{figure}
+
+\textbf{Encoder.} We stack the three RGB frames into nine channels for the first convolution to compare directly.
+Two coordinate channels supply pixel locations (CoordConv~\citep{coordconv}).
+The convolutional stem~\citep{xiao2021early} has two $3{\times}3$ stride-2 convolutions with GroupNorm,
+followed by a $2{\times}2$ patch embedding. This gives 64 tokens of width 192
+(ViT-Tiny~\citep{deit}). We add learned position embeddings and apply four pre-norm transformer
+blocks~\citep{vit}. We reduce each token to 32 features and flatten the $8{\times}8$ grid. This preserves
+features at each location for planning~\citep{dinowm}.
+
+A small CNN also extracts eight keypoints per frame by spatial soft-argmax~\citep{finn2016}. We concatenate
+their 48 coordinates with the 2,048 grid features and project them through an MLP
+($2{,}096\to1{,}024\to768$). We append a detached copy of the coordinates to the learned
+embedding, so the predictor works on 816 dimensions. The exported model keeps this path but returns only the
+first 768. The encoder has 4.9M parameters (Fig.~\ref{fig:encoder}).
+
+\textbf{Predictor.} Starting from $\zh_0=\z_0$, the predictor applies the residual update
+$\zh_{k+1}=\zh_k+\Delta(\zh_k,u_k)$ five times, where $u_k$ contains the next five actions.
+A two-layer MLP of width 128 embeds this 10-dimensional input. We concatenate the action embedding with
+$\zh_k$ and project the result to 512 dimensions. The same action embedding conditions two residual
+MLP blocks ($512\to1{,}024\to512$, dropout 0.1) through FiLM~\citep{film}. We zero-initialize the output layer,
+so the predictor starts as the identity.
+
+\textbf{Training objective.} We encode the six windows as $\z_0,\dots,\z_5$ and predict $\zh_1,\dots,\zh_5$
+from $\z_0$ and the recorded actions. The same encoder produces the initial and target embeddings and
+receives gradients through both. We minimize
+\begin{equation*}
+  \mathcal{L} = 25\,\mathcal{L}_{\text{MSE}} + 0.5\,\mathcal{R}_{\text{batch}} + 0.5\,\mathcal{R}_{\text{clip}}
+  + \mathcal{L}_{\text{NCE-t}} + 0.5\,\mathcal{L}_{\text{NCE}} + 4\,\mathcal{L}_{\text{act}}
+  + \mathcal{L}_{\text{inv}} + 0.5\,\mathcal{L}_{\text{inv-cyc}}.
+\end{equation*}
+\begin{itemize}
+  \item The prediction loss $\mathcal{L}_{\text{MSE}}$ measures the mean squared error between each
+    prediction $\zh_k$ and its target $\z_k$.
+  \item Temporal InfoNCE~\citep{infonce} ($\mathcal{L}_{\text{NCE-t}}$) matches each prediction to its
+    target among all $6B$ windows in a batch of $B$ clips. Other windows from the same clip are hard to
+    distinguish because they share a background. The per-horizon term
+    $\mathcal{L}_{\text{NCE}}$ uses only targets at the same prediction horizon. The two terms share a
+    learned temperature initialized to 0.05.
+  \item For the planning loss $\mathcal{L}_{\text{act}}$, we roll out the predictor from $\z_0$ under the
+    true actions and 15 distractor sequences. Seven come from other clips and eight are Gaussian
+    perturbations of the true actions. We score each rollout by its negative mean squared distance from
+    the five target embeddings. A cross-entropy loss with temperature 0.02 then favors the true sequence.
+  \item A linear inverse-dynamics head estimates the intervening actions from two consecutive embeddings.
+    We train it on pairs from the encoder ($\mathcal{L}_{\text{inv}}$) and from the predictor's rollout
+    ($\mathcal{L}_{\text{inv-cyc}}$).
+\end{itemize}
+
+\textbf{Per-environment SIGReg.} In an earlier LeWM-style model~\citep{lewm}, the Maze embeddings barely
+changed as the agent moved. We had applied SIGReg~\citep{lejepa} to batches containing both environments.
+SIGReg encourages an isotropic Gaussian distribution using the Epps--Pulley statistic on 1,024 random
+one-dimensional projections. Differences between Wall and Maze can contribute to the spread of a mixed
+batch even when the embeddings vary little within Maze.
+
+We therefore compute SIGReg separately for Wall and Maze and weight each penalty by the environment's
+share of the batch. We apply it both to the embeddings ($\mathcal{R}_{\text{batch}}$) and to their
+deviations from each clip's temporal mean ($\mathcal{R}_{\text{clip}}$). Subtracting the clip mean removes
+features that stay constant throughout the clip. Both penalties act on the 768 learned dimensions.
+
+\textbf{Optimization.} We trained with AdamW, a learning rate of $10^{-3}$, a batch size of 256, and
+weight decay of $10^{-4}$ on matrix parameters. After 1,000 warmup steps, we followed a cosine decay schedule
+planned for 10,000 steps and stopped at step 5,000. We trained in fp16 mixed precision, clipped gradients at 1.0, and
+exported an exponential moving average of the weights (decay 0.999). Training the final submission on all
+3,332 episodes took about 22 minutes on one 11\,GB GPU. The model has 8.15M parameters and occupies
+15.8\,MiB in fp16.
+
+% ---------------------------------------------------------------- 5
+\section{Results}
+
+\begin{table}[t]
+  \centering
+  \small
+  \caption{Hidden leaderboard scores, normalized to the organizers' reference model. The
+    LeWM-style model received a score but exceeded the
+    four-minute CPU limit by 0.4 minutes and was disqualified.}
+
+\label{tab:hidden}
+  \begin{tabular}{@{}llc@{}}
+    \toprule
+    Model & Encoder / predictor, regularizer & Hidden \\
+    \midrule
+    Floor & untrained encoder, no dynamics & 0 \\
+    Organizers' reference & small CNN / MLP & 1.000 \\
+    LeWM-style (ours) & per-frame ViT / transformer, SIGReg & 0.677 \\
+    ResNet (ours, submit2) & stacked-frame ResNet + keypoints / FiLM MLP, VCReg & 1.095 \\
+    \textbf{Final (ours)} & \textbf{conv-stem ViT + keypoints / FiLM MLP, per-env.\ SIGReg} & \textbf{1.127} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The final model scored 1.127 on the hidden leaderboard, 0.032 above our ResNet submission
+(Table~\ref{tab:hidden}). The ResNet had ranked first on November 19, when the next entry scored 1.038.
+
+\begin{figure}[t]
+  \centering
+  \begin{subfigure}[b]{0.49\figw}
+    \includegraphics[width=\linewidth]{figs/convstem.png}
+    \caption{Encoder choice}
+    \label{fig:stem}
+  \end{subfigure}\hspace{0.02\figw}
+  \begin{subfigure}[b]{0.49\figw}
+    \includegraphics[width=\linewidth]{figs/sigreg.png}
+    \caption{Anti-collapse regularizer}
+    \label{fig:sigreg}
+  \end{subfigure}
+  \caption{Local scores with all other settings held fixed. \textbf{(a)} Best overall score for each
+    encoder and its Wall planning score before and after a one-pixel shift. \textbf{(b)} Score over
+    training for VCReg and two SIGReg variants. Thin lines are individual runs; the right panel
+    enlarges the peak.}
+
+\label{fig:design}
+\end{figure}
+
+\textbf{Encoder choice.} The three encoders had similar peak local scores, from 1.153 to 1.167
+(Fig.~\ref{fig:stem}). A one-pixel shift in every frame lowered the plain ViT's Wall
+planning score from 1.00 to 0.73. Both the CNN and the convolutional stem retained their Wall planning scores. A small
+agent can cross a patch boundary in a single pixel, changing which token represents it. The stem's
+overlapping convolutions give neighboring tokens access to some of the same pixels. We kept the stem
+for this stability.
+
+\textbf{Regularization.} With SIGReg applied to the mixed batch, local scores ranged from 0.4 to 0.8
+(Fig.~\ref{fig:sigreg}). Computing SIGReg separately in each environment brought the peak score to about
+1.16, comparable to VCReg. Later in training, per-environment SIGReg lost
+about 0.02 points between steps 5,000 and 10,000, while VCReg lost about 0.05 from its earlier peak.
+
+\subsection{Ablation study}
+
+\label{sec:ablation}
+
+\begin{table}[!b]
+  \centering
+  \small
+  \caption{Ablations on the final model. We varied one component at a time, trained three seeds with the
+    final recipe on all non-holdout episodes, and report the mean local score. Seeds of the
+    full model differed by at most 0.007. Parentheses give the change from the full model.}
+
+\label{tab:ablation}
+  \setlength{\tabcolsep}{5pt}
+  \begin{tabular}{@{}lllcc@{}}
+    \toprule
+    Kind & Variant & What changes & Split A ($\Delta$) & Split B ($\Delta$) \\
+    \midrule
+    & Full model & --- & 1.113 & 1.115 \\
+    \midrule
+    \multirow{4}{*}{Loss} & $-$ temporal InfoNCE & contrastive term off & 0.811 (\textbf{$-$0.302})$^\dagger$ & 0.806 ($-$0.309) \\
+    & $-$ per-horizon InfoNCE & same-horizon term off & 1.104 ($-$0.009) & 1.098 ($-$0.017) \\
+    & $-$ planning loss & action contrast off & 1.061 (\textbf{$-$0.052}) & 1.062 ($-$0.053) \\
+    & $-$ inverse heads & both inverse losses off & 1.082 ($-$0.031) & 1.065 ($-$0.049) \\
+    \midrule
+    \multirow{2}{*}{Reg.} & mixed-batch SIGReg & one penalty for both envs. & 0.392 (\textbf{$-$0.721}) & 0.357 ($-$0.758) \\
+    & $-$ within-clip SIGReg & $\mathcal{R}_{\text{clip}}$ off & 1.123 ($+$0.010) & 1.131 ($+$0.016) \\
+    \midrule
+    \multirow{3}{*}{Arch.} & $-$ keypoints & no soft-argmax branch & 1.115 ($+$0.002) & 1.111 ($-$0.004) \\
+    & conv stem $\to$ patches & $8{\times}8$ patch embedding & 1.092 ($-$0.020) & 1.092 ($-$0.023) \\
+    & FiLM $\to$ plain MLP & action concatenated once & 1.115 ($+$0.002) & 1.113 ($-$0.002) \\
+    \midrule
+    Training & $-$ predictor dropout & dropout 0.1 $\to$ 0 & 1.109 ($-$0.004) & 1.113 ($-$0.002) \\
+    \bottomrule
+    \multicolumn{5}{@{}l@{}}{\footnotesize $^\dagger$One seed matched the full model (1.117). The other two scored 0.66 and 0.65.}
+  \end{tabular}
+\end{table}
+
+Applying SIGReg to the mixed batch produced the largest drop in Table~\ref{tab:ablation}. On split A the
+overall score fell from 1.113 to 0.392, and planning fell to between 0.02 and 0.05 in both environments.
+Without temporal InfoNCE, training became unreliable. One seed matched the full model. In the other two,
+Wall was unaffected, but Maze position fell from 0.98 to about 0.3 and Maze planning to 0.02. Without the
+need to tell apart windows that share a background, the encoder has little reason to retain position.
+
+Removing the planning loss lowered the score by about 0.05, mostly through Maze planning, which fell from
+1.52 to 1.25 on split A. Removing the inverse heads cost 0.031 on split A and 0.049 on split B, almost
+entirely through Wall inverse dynamics. A plain $8{\times}8$ patch embedding cost about 0.02, mostly in
+planning. Removing per-horizon InfoNCE cost 0.009 and 0.017, mostly because one seed scored 1.079 with
+weaker Maze planning. The keypoints, FiLM, and predictor dropout changed the score by less than the spread
+between seeds. Removing within-clip SIGReg gave a small improvement on both splits, as removing
+within-clip VCReg did for the ResNet. Every change larger than 0.01 had the same sign on the two splits.
+
+% ---------------------------------------------------------------- 6
+\section{Limitations and conclusion}
+
+We calibrated our local evaluation against the seven hidden scores of a single ResNet submission. Even
+for that model, the local estimate for Wall inverse dynamics was 1.18, compared with 0.97 on the leaderboard.
+The encoder and regularizer comparisons and the ablations rely on local scores. With three seeds per
+variant, they cannot resolve differences much smaller than 0.01.
+
+The planning results also leave a question about rollout accuracy. On Wall, the ResNet's error under the true actions,
+relative to the typical distance between goals, was about four times the reference model's. Planning only
+asks that the true sequence land closer to the goal than the distractors, even if every endpoint is far
+off, and our planning loss rewards exactly this ordering. A next experiment would start rollouts from intermediate windows and penalize their prediction
+errors to see whether this reduces drift.
+
+% ---------------------------------------------------------------- refs
+\small
+\setlength{\bibsep}{0pt plus 0.3ex}
+\begin{thebibliography}{10}
+
+  \bibitem{lewm}
+  L.~Maes, Q.~Le~Lidec, D.~Scieur, Y.~LeCun, and R.~Balestriero.
+  \newblock LeWorldModel: Stable End-to-End Joint-Embedding Predictive Architecture from Pixels.
+  \newblock \emph{arXiv:2603.19312}, 2026.
+
+  \bibitem{lejepa}
+  R.~Balestriero and Y.~LeCun.
+  \newblock LeJEPA: Provable and Scalable Self-Supervised Learning Without the Heuristics.
+  \newblock \emph{arXiv:2511.08544}, 2025.
+
+  \bibitem{infonce}
+  A.~van~den Oord, Y.~Li, and O.~Vinyals.
+  \newblock Representation Learning with Contrastive Predictive Coding.
+  \newblock \emph{arXiv:1807.03748}, 2018.
+
+  \bibitem{coordconv}
+  R.~Liu, J.~Lehman, P.~Molino, F.~Petroski~Such, E.~Frank, A.~Sergeev, and J.~Yosinski.
+  \newblock An Intriguing Failing of Convolutional Neural Networks and the CoordConv Solution.
+  \newblock In \emph{NeurIPS}, 2018.
+
+  \bibitem{xiao2021early}
+  T.~Xiao, M.~Singh, E.~Mintun, T.~Darrell, P.~Doll{\'a}r, and R.~Girshick.
+  \newblock Early Convolutions Help Transformers See Better.
+  \newblock In \emph{NeurIPS}, 2021.
+
+  \bibitem{vit}
+  A.~Dosovitskiy, L.~Beyer, A.~Kolesnikov, D.~Weissenborn, X.~Zhai, T.~Unterthiner, M.~Dehghani, M.~Minderer,
+  G.~Heigold, S.~Gelly, J.~Uszkoreit, and N.~Houlsby.
+  \newblock An Image is Worth 16x16 Words: Transformers for Image Recognition at Scale.
+  \newblock In \emph{ICLR}, 2021.
+
+  \bibitem{deit}
+  H.~Touvron, M.~Cord, M.~Douze, F.~Massa, A.~Sablayrolles, and H.~J{\'e}gou.
+  \newblock Training data-efficient image transformers \& distillation through attention.
+  \newblock In \emph{ICML}, PMLR 139:10347--10357, 2021.
+
+  \bibitem{dinowm}
+  G.~Zhou, H.~Pan, Y.~LeCun, and L.~Pinto.
+  \newblock DINO-WM: World Models on Pre-trained Visual Features enable Zero-shot Planning.
+  \newblock In \emph{ICML}, PMLR 267:79115--79135, 2025.
+
+  \bibitem{finn2016}
+  C.~Finn, X.~Y.~Tan, Y.~Duan, T.~Darrell, S.~Levine, and P.~Abbeel.
+  \newblock Deep Spatial Autoencoders for Visuomotor Learning.
+  \newblock In \emph{ICRA}, 2016.
+
+  \bibitem{film}
+  E.~Perez, F.~Strub, H.~de~Vries, V.~Dumoulin, and A.~Courville.
+  \newblock FiLM: Visual Reasoning with a General Conditioning Layer.
+  \newblock In \emph{AAAI}, 2018.
+
+\end{thebibliography}
+
+\end{document}
