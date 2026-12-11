@@ -77,14 +77,17 @@ class Encoder(nn.Module):
     """
 
     def __init__(self, dim=768, vit_dim=192, vit_depth=4, bottleneck=32, kp=8, kp_skip=True, kp_skip_scale=1.0,
-                 dim_head=64):
+                 dim_head=64, stem="conv"):
         super().__init__()
         self.kp_skip, self.kp_skip_scale = kp_skip and kp > 0, kp_skip_scale
         cin, d = HIST * 3 + 2, vit_dim
-        self.stem = nn.Sequential(
-            nn.Conv2d(cin, d // 4, 3, stride=2, padding=1), nn.GroupNorm(8, d // 4), nn.GELU(),  # 64 -> 32
-            nn.Conv2d(d // 4, d // 2, 3, stride=2, padding=1), nn.GroupNorm(8, d // 2), nn.GELU(),  # 32 -> 16
-            nn.Conv2d(d // 2, d, 2, stride=2))  # 16 -> 8
+        if stem == "patch":  # ablation: plain ViT patch embedding, non-overlapping 8x8 patches
+            self.stem = nn.Conv2d(cin, d, 8, stride=8)
+        else:
+            self.stem = nn.Sequential(
+                nn.Conv2d(cin, d // 4, 3, stride=2, padding=1), nn.GroupNorm(8, d // 4), nn.GELU(),  # 64 -> 32
+                nn.Conv2d(d // 4, d // 2, 3, stride=2, padding=1), nn.GroupNorm(8, d // 2), nn.GELU(),  # 32 -> 16
+                nn.Conv2d(d // 2, d, 2, stride=2))  # 16 -> 8
         self.pos = nn.Parameter(torch.randn(1, 64, d) * 0.02)
         self.blocks = nn.ModuleList([ViTBlock(d, d // 64, dim_head, 4 * d) for _ in range(vit_depth)])
         self.norm = nn.LayerNorm(d)
@@ -149,8 +152,9 @@ class Encoder(nn.Module):
 class FiLMBlock(nn.Module):
     """Residual MLP block whose LayerNorm output is scaled and shifted by the action embedding (zero-initialized)."""
 
-    def __init__(self, dim, hidden, cond, drop=0.0):
+    def __init__(self, dim, hidden, cond, drop=0.0, film=True):
         super().__init__()
+        self.film = film  # ablation: film=False drops the per-block action conditioning (action enters the input only)
         self.drop = nn.Dropout(drop)
         self.norm = nn.LayerNorm(dim, elementwise_affine=False)
         self.mod = nn.Linear(cond, 2 * dim)
@@ -161,8 +165,10 @@ class FiLMBlock(nn.Module):
         nn.init.zeros_(self.fc2.bias)
 
     def forward(self, h, c):
-        s, t = self.mod(c).chunk(2, -1)
-        x = self.norm(h) * (1 + s) + t
+        x = self.norm(h)
+        if self.film:
+            s, t = self.mod(c).chunk(2, -1)
+            x = x * (1 + s) + t
         return h + self.fc2(self.drop(F.gelu(self.fc1(x))))
 
 
@@ -170,11 +176,11 @@ class Predictor(nn.Module):
     """z_{k+1} = z_k + Delta(z_k, a_k). The action chunk is embedded once; the embedding enters the input layer and
     conditions every block through FiLM. The output layer starts at zero, so the untrained predictor is the identity."""
 
-    def __init__(self, dim, width=512, hidden=1024, depth=2, cond=128, drop=0.1):
+    def __init__(self, dim, width=512, hidden=1024, depth=2, cond=128, drop=0.1, film=True):
         super().__init__()
         self.act = nn.Sequential(nn.Linear(ADIM, cond), nn.GELU(), nn.Linear(cond, cond), nn.GELU())
         self.inp = nn.Linear(dim + cond, width)
-        self.blocks = nn.ModuleList([FiLMBlock(width, hidden, cond, drop) for _ in range(depth)])
+        self.blocks = nn.ModuleList([FiLMBlock(width, hidden, cond, drop, film) for _ in range(depth)])
         self.out_norm = nn.LayerNorm(width)
         self.out = nn.Linear(width, dim)
         nn.init.zeros_(self.out.weight)
@@ -238,8 +244,9 @@ def count_macs(model: nn.Module) -> float:
 
 def build(cfg):
     enc = Encoder(cfg["dim"], vit_dim=cfg["vit_dim"], vit_depth=cfg["vit_depth"], bottleneck=cfg["bottleneck"],
-                  kp=cfg["kp"], kp_skip=cfg["kp_skip"], kp_skip_scale=cfg["kp_skip_scale"])
+                  kp=cfg["kp"], kp_skip=cfg["kp_skip"], kp_skip_scale=cfg["kp_skip_scale"],
+                  stem=cfg.get("stem", "conv"))
     zdim = cfg["dim"] + (HIST * cfg["kp"] * 2 if enc.kp_skip else 0)  # width of z during training
     pred = Predictor(zdim, width=cfg["pred_width"], hidden=cfg["pred_hidden"], depth=cfg["pred_depth"],
-                     cond=cfg["pred_cond"], drop=cfg["pred_drop"])
+                     cond=cfg["pred_cond"], drop=cfg["pred_drop"], film=cfg.get("pred_film", True))
     return WorldModel(enc, pred)

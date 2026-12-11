@@ -108,7 +108,10 @@ def losses(model, inv_head, frames_u8, actions, cfg, sigreg, nce_scale, env):
         # computed within one environment and weighted by its share of the batch
         tr = target[..., :cfg["dim"]]
         dv = tr - tr.mean(1, keepdim=True)
-        groups = [env == v for v in (0, 1) if int((env == v).sum()) > 1]
+        if cfg.get("sig_per_env", True):
+            groups = [env == v for v in (0, 1) if int((env == v).sum()) > 1]
+        else:  # ablation: one SIGReg over the mixed batch
+            groups = [torch.ones_like(env, dtype=torch.bool)]
 
         def sg(x):
             return sum(sigreg(x[g].transpose(0, 1)) * g.float().mean() for g in groups)
