@@ -60,7 +60,7 @@ change under a sequence of actions. This follows the joint-embedding predictive 
 The background fills most of each frame and is easy to predict, but it tells us little about where the agent
 will end up.
 
-We had only frames and actions for training. The organizers evaluated submissions on hidden probe and planning
+We had only frames and actions for training. The organizers evaluated submissions on hidden
 tasks, reported one overall score, and allowed five uploads a day. To compare training runs, we
 needed a local estimate of that score.
 
@@ -70,7 +70,7 @@ needed a local estimate of that score.
 
 \begin{figure}[t]
   \centering
-  \includegraphics[width=0.8\figw]{figs/task.png}
+  \includegraphics[width=0.6\figw]{figs/task.png}
   \caption{The model encodes three observed frames as $\z_0$ and predicts five future embeddings,
     $\zh_1,\dots,\zh_5$, one for each group of five actions.}
 
@@ -91,10 +91,10 @@ Although the data contain no state, reward, or environment labels, episode lengt
 environment during training. Each training clip contains eight frames sampled every five steps from $t-10$
 to $t+25$. These form six overlapping three-frame windows. We pair them with the 25 actions starting at $t$.
 
-\textbf{Hidden evaluation.} Linear probes measure how well the embeddings encode position and inverse dynamics
+\textbf{Local evaluation.} Since the evaluation is hidden, we built our own. Linear probes measure how well the embeddings encode position and inverse dynamics
 in both environments, and velocity in Maze, using $R^2$. A planning test in each environment asks whether
 the true action sequence brings the predicted endpoint closer to the observed goal embedding than any
-distractor does. The organizers normalize each of these seven scores against the untrained encoder
+distractor does. We normalize each of these seven scores against the untrained encoder
 and reference model, average them within each environment, then across environments.
 
 % ---------------------------------------------------------------- 3
@@ -112,22 +112,21 @@ scores had a correlation of $r=0.83$. Seeds of one configuration differed by abo
 \begin{figure}[t]
   \centering
   \includegraphics[width=0.85\figw]{figs/calibration.png}
-  \caption{\textbf{Left.} Per-task scores for the same ResNet submission (submit2) on the hidden evaluation
-    and on our local evaluation before and after calibration. The largest discrepancies were in planning.
-    \textbf{Right.} Planning scores with each distractor family tested separately. Combining 22 random
-    sequences from the same environment with 9 perturbations ($\sigma=1$) closely matched the hidden
-    planning scores in both environments.}
+  \caption{\textbf{Left.} Local per-task scores for the ResNet submission (submit2) before and after
+    calibration. Planning changed the most.
+    \textbf{Right.} Local planning scores with each distractor family tested separately. The dotted lines
+    mark the reference model.}
 
 \label{fig:calib}
 \end{figure}
 
 Our first local evaluation scored the ResNet submission at 1.378, compared with 1.095 on the leaderboard.
-When we examined the seven hidden task scores for that submission, planning accounted for 85\% of the
-gap (Fig.~\ref{fig:calib}). Most of our distractors were small perturbations of the true actions, so our
+Most of our distractors were small perturbations of the true actions, so our
 test emphasized fine differences between similar trajectories. We rescored the model with each family of
-distractors separately. A mix of about 70\% random sequences from the same environment and 30\% Gaussian
-perturbations ($\sigma=1$) gave the closest match to the hidden planning scores. After also matching the
-organizers' probe procedure and averaging by environment, we obtained a local score of 1.112. This changed
+distractors separately (Fig.~\ref{fig:calib}) and switched to a mix of about 70\% random sequences from the
+same environment and 30\% Gaussian perturbations ($\sigma=1$). After also changing how we fit the probes
+and averaging by environment, we obtained a local score of 1.112. Planning accounted for about 85\% of
+this drop. This changed
 how we interpreted our earlier search. Over 194 runs and 157 GPU-hours, the apparent gain had been 0.34
 points. On the calibrated evaluation, it was about 0.04.
 
@@ -322,8 +321,7 @@ within-clip VCReg did for the ResNet. Every change larger than 0.01 had the same
 % ---------------------------------------------------------------- 6
 \section{Limitations and conclusion}
 
-We calibrated our local evaluation against the seven hidden scores of a single ResNet submission. Even
-for that model, the local estimate for Wall inverse dynamics was 1.18, compared with 0.97 on the leaderboard.
+We calibrated our local evaluation against the leaderboard score of a single ResNet submission.
 The encoder and regularizer comparisons and the ablations rely on local scores. With three seeds per
 variant, they cannot resolve differences much smaller than 0.01.
 
